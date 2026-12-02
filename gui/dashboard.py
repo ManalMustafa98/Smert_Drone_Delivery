@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from math import cos, radians, sin
+from math import sin
 
 import pygame
 
+from environment.constraints import movement_cost, validate_package_weight
 from environment.grid import (
     Building,
     Cell,
@@ -16,27 +17,37 @@ from environment.grid import (
     screen_to_grid,
 )
 from environment.obstacles import ObstacleField
-from simulation.mission import MissionParameters, MissionSimulator
+from simulation.mission import MissionParameters, MissionSimulator, PlannerComparison
 from .state import Configuration
 
-BG = (22, 28, 34)
-PANEL = (34, 43, 51)
-PANEL_LIGHT = (40, 51, 60)
-ACCENT = (56, 163, 165)
-TEXT = (226, 232, 240)
-MUTED = (148, 163, 184)
-BORDER = (54, 69, 79)
-BLUE = (56, 189, 248)
-ROUTE_COLOR = (35, 45, 50)
-ROUTE_OUTLINE = (232, 235, 227)
-GREEN = (34, 197, 94)
-AMBER = (245, 158, 11)
-RED = (239, 68, 68)
-CITY_BASE = (197, 205, 198)
-CITY_ROAD = (107, 119, 124)
-CITY_PARK = (139, 165, 133)
-CITY_GROUND = (180, 191, 183)
-WIND_COLOR = (215, 224, 222)
+BG = (20, 29, 44)
+PANEL = (32, 47, 67)
+PANEL_LIGHT = (46, 65, 88)
+ACCENT = (93, 240, 217)
+TEXT = (249, 251, 255)
+MUTED = (192, 207, 225)
+BORDER = (83, 112, 142)
+BLUE = (96, 178, 255)
+ROUTE_COLOR = (255, 126, 78)
+ROUTE_OUTLINE = (255, 255, 255)
+GREEN = (93, 230, 165)
+AMBER = (255, 203, 112)
+RED = (255, 119, 145)
+PURPLE = (205, 170, 255)
+CITY_BASE = (204, 218, 215)
+CITY_ROAD = (98, 117, 135)
+CITY_PARK = (124, 177, 132)
+BUILDING_COLORS = {
+    "home": (232, 177, 128),
+    "house": (242, 201, 122),
+    "office": (115, 166, 210),
+    "warehouse": (169, 150, 214),
+}
+SLIDER_COLORS = {
+    "weight": AMBER,
+    "battery": GREEN,
+    "wind_speed": BLUE,
+}
 BIRD_COLOR = (56, 76, 63)
 BIRD_HIGHLIGHT = (213, 203, 169)
 RAINFALL = {
@@ -44,18 +55,14 @@ RAINFALL = {
     "Moderate Rain": (58, 175, 11),
     "Heavy Rain": (145, 255, 15),
 }
-DIRECTION_DEGREES = {
-    "North": 0,
-    "North-East": 45,
-    "East": 90,
-    "South-East": 135,
-    "South": 180,
-    "South-West": 225,
-    "West": 270,
-    "North-West": 315,
-}
-
 ALGORITHMS = ("A* Search", "Genetic Algorithm", "Simulated Annealing", "Compare All")
+COMPARE_ALGORITHMS = ("A* Search", "Genetic Algorithm", "Simulated Annealing")
+ALGORITHM_COLORS = {
+    "A* Search": BLUE,
+    "Genetic Algorithm": PURPLE,
+    "Simulated Annealing": AMBER,
+    "Compare All": ACCENT,
+}
 WEATHER_OPTIONS = ("Clear", "Light Rain", "Moderate Rain", "Heavy Rain")
 DIRECTIONS = ("North", "North-East", "East", "South-East", "South", "South-West", "West", "North-West")
 DROPDOWN_OPTIONS = {
@@ -77,14 +84,18 @@ class DronePlannerApp:
         self.clock = pygame.time.Clock()
         self.font = pygame.font.SysFont("segoeui", 15)
         self.small_font = pygame.font.SysFont("segoeui", 13)
+        self.value_font = pygame.font.SysFont("segoeui", 13, bold=True)
         self.bold_font = pygame.font.SysFont("segoeui", 16, bold=True)
-        self.heading_font = pygame.font.SysFont("segoeui", 20, bold=True)
-        self.title_font = pygame.font.SysFont("segoeui", 24, bold=True)
+        self.heading_font = pygame.font.SysFont("bahnschrift", 20, bold=True)
+        self.title_font = pygame.font.SysFont("bahnschrift", 25, bold=True)
 
         self.city = CityGrid()
         self.config = Configuration()
         self.obstacles = ObstacleField(self.city)
         self.simulator = MissionSimulator(self.city, self.obstacles)
+        self.compare_all_running = False
+        self.compare_all_index = 0
+        self.compare_all_results: dict[str, PlannerComparison] = {}
         self.selection_mode: str | None = None
         self.open_dropdown: str | None = None
         self.clicked_control: str | None = None
@@ -92,9 +103,7 @@ class DronePlannerApp:
         self.notice = "Select a pickup or drop-off button, then choose an open cell."
         self.notice_is_error = False
         self.hovered_cell: Cell | None = None
-        self.page_scroll = 0
         self.settings_scroll = 0
-        self.body_height = 0
         self.settings_content_height = 0
         self.hitboxes: list[tuple[str, pygame.Rect]] = []
         self.map_view_rect = pygame.Rect(0, 0, 0, 0)
@@ -102,7 +111,6 @@ class DronePlannerApp:
         self.tile_width = 1.0
         self.tile_height = 1.0
         self.camera_rotation = 0.0
-        self.camera_tilt = 0.5
         self.camera_dragging = False
         self.last_camera_position: tuple[int, int] | None = None
         self.active_slider: str | None = None
@@ -146,7 +154,10 @@ class DronePlannerApp:
     def _panel(self, rect: pygame.Rect, title: str, subtitle: str | None = None) -> None:
         pygame.draw.rect(self.screen, PANEL, rect, border_radius=5)
         pygame.draw.rect(self.screen, BORDER, rect, width=1, border_radius=5)
-        self._text(self.screen, title, (rect.x + 17, rect.y + 13), TEXT, self.heading_font)
+        self._text(
+            self.screen, title, (rect.x + 17, rect.y + 13), TEXT,
+            self.heading_font, rect.width - 34,
+        )
         if subtitle:
             self._text(
                 self.screen, subtitle, (rect.x + 18, rect.y + 39), MUTED, self.small_font,
@@ -156,48 +167,19 @@ class DronePlannerApp:
     def _layout(self) -> dict[str, pygame.Rect]:
         width, height = self.screen.get_size()
         margin = int(_clamp(width * 0.012, 8, 20))
-        gap = int(_clamp(width * 0.01, 8, 16))
+        gap = int(_clamp(width * 0.01, 8, 14))
         content_width = max(1, width - margin * 2)
-        side_width = min(
-            int(_clamp(width * 0.18, 190, 270)),
-            max(130, content_width // 3),
-        )
-        narrow_layout = width < 1120
-        if narrow_layout:
-            map_width = max(1, content_width - side_width - gap)
-            telemetry_width = content_width
-        else:
-            main_width = content_width - side_width - gap * 2
-            map_width = round(main_width * 0.7)
-            telemetry_width = main_width - map_width
-
-        top_y = 88 - self.page_scroll
-        row_height = int(_clamp(height * 0.78, 440, 760))
+        side_width = int(_clamp(width * 0.19, 180, 260))
+        compare_width = int(_clamp(width * 0.24, 220, 320))
+        map_width = max(1, content_width - side_width - compare_width - gap * 2)
+        top_y = 82
+        row_height = max(1, height - top_y - 40)
         settings_rect = pygame.Rect(margin, top_y, side_width, row_height)
         map_rect = pygame.Rect(settings_rect.right + gap, top_y, map_width, row_height)
-        if narrow_layout:
-            telemetry_rect = pygame.Rect(
-                margin, top_y + row_height + gap, telemetry_width, 450
-            )
-            compare_y = telemetry_rect.bottom + gap
-            self.body_height = (
-                row_height + gap + telemetry_rect.height + gap + 280 + 30
-            )
-        else:
-            telemetry_rect = pygame.Rect(
-                map_rect.right + gap, top_y, telemetry_width, row_height
-            )
-            compare_y = top_y + row_height + gap
-            self.body_height = row_height + gap + 280 + 30
-
-        compare_rect = pygame.Rect(margin, compare_y, width - margin * 2, 280)
-        self.page_scroll = int(_clamp(
-            self.page_scroll, 0, max(0, self.body_height - (height - 88))
-        ))
+        compare_rect = pygame.Rect(map_rect.right + gap, top_y, compare_width, row_height)
         return {
             "settings": settings_rect,
             "map": map_rect,
-            "telemetry": telemetry_rect,
             "compare": compare_rect,
         }
 
@@ -209,174 +191,328 @@ class DronePlannerApp:
         self._text(self.screen, "Smart Drone Delivery Planner", (43, 11), TEXT, self.title_font)
         self._text(
             self.screen, "Autonomous Navigation & Route Optimization",
-            (44, 42), MUTED, self.small_font,
+            (44, 42), ACCENT, self.small_font,
+        )
+        indicator, color = self._algorithm_indicator()
+        badge_width = self.small_font.size(indicator)[0] + 20
+        badge = pygame.Rect(width - badge_width - 18, 19, badge_width, 32)
+        pygame.draw.rect(self.screen, PANEL_LIGHT, badge, border_radius=6)
+        pygame.draw.rect(self.screen, color, badge, width=1, border_radius=6)
+        self._text(
+            self.screen, indicator, (badge.x + 10, badge.y + 9), color,
+            self.small_font, badge.width - 20,
+        )
+
+    def _algorithm_indicator(self) -> tuple[str, tuple[int, int, int]]:
+        if self.compare_all_running:
+            algorithm = COMPARE_ALGORITHMS[self.compare_all_index]
+            run_state = {
+                "paused": "PAUSED",
+                "waiting": "WAITING",
+            }.get(self.simulator.status, "RUN")
+            return (
+                f"{run_state} {self.compare_all_index + 1}/3 • {algorithm}",
+                ALGORITHM_COLORS[algorithm],
+            )
+        if len(self.compare_all_results) == len(COMPARE_ALGORITHMS):
+            return "COMPARE ALL COMPLETE", ACCENT
+        if self.simulator.is_active:
+            algorithm = self.simulator.params.algorithm
+            if algorithm == "Compare All":
+                algorithm = "A* Search"
+            run_state = {
+                "paused": "PAUSED",
+                "waiting": "WAITING",
+            }.get(self.simulator.status, "RUNNING")
+            return f"{run_state} • {algorithm}", ALGORITHM_COLORS[algorithm]
+        return (
+            f"SELECTED • {self.config.algorithm}",
+            ALGORITHM_COLORS[self.config.algorithm],
         )
 
     def _draw_settings(self, rect: pygame.Rect) -> None:
-        title = "Settings" if rect.width < 220 else "Simulation settings"
-        subtitle = "A* mission settings" if rect.width < 220 else "A* route planning and delivery simulation"
-        self._panel(rect, title, subtitle)
-        viewport = pygame.Rect(rect.x + 10, rect.y + 62, rect.width - 20, rect.height - 78)
+        pygame.draw.rect(self.screen, PANEL, rect, border_radius=5)
+        pygame.draw.rect(self.screen, BORDER, rect, width=1, border_radius=5)
+        viewport = pygame.Rect(rect.x + 8, rect.y + 14, rect.width - 16, rect.height - 28)
         self.hitboxes = []
         parent_clip = self.screen.get_clip()
         self.screen.set_clip(viewport.clip(parent_clip))
         y = viewport.y + 8 - self.settings_scroll
         x = viewport.x + 8
         width = viewport.width - 16
+        vertical_gap = 10
         dropdown_menu: tuple[str, pygame.Rect, tuple[str, ...], str] | None = None
         mouse_position = pygame.mouse.get_pos()
 
-        def section(label: str) -> None:
+        def section(label: str, color: tuple[int, int, int]) -> None:
             nonlocal y
-            self._text(self.screen, label.upper(), (x, y + 3), ACCENT, self.small_font)
-            pygame.draw.line(self.screen, BORDER, (x, y + 23), (x + width, y + 23))
-            y += 31
+            self._text(self.screen, label.upper(), (x, y + 2), color, self.small_font)
+            pygame.draw.line(self.screen, BORDER, (x, y + 20), (x + width, y + 20))
+            y += 24 + vertical_gap
 
-        def dropdown(key: str, label: str, value: str) -> None:
+        def dropdown(
+            key: str, label: str, value: str,
+            control_x: int | None = None, control_width: int | None = None,
+            advance: bool = True,
+        ) -> None:
             nonlocal y, dropdown_menu
-            self._text(self.screen, label, (x, y), MUTED, self.small_font)
-            button = pygame.Rect(x, y + 20, width, 32)
+            left = x if control_x is None else control_x
+            button_width = width if control_width is None else control_width
+            self._text(self.screen, label, (left, y), MUTED, self.small_font, button_width)
+            button = pygame.Rect(left, y + 16, button_width, 27)
             highlighted = self._control_highlighted(key, button)
             open_menu = self.open_dropdown == key
-            fill = (43, 61, 68) if highlighted or open_menu else (28, 37, 44)
+            fill = (63, 101, 125) if highlighted or open_menu else (43, 64, 87)
             border = ACCENT if highlighted or open_menu else BORDER
-            pygame.draw.rect(self.screen, fill, button, border_radius=3)
-            pygame.draw.rect(self.screen, border, button, width=1, border_radius=3)
-            self._text(self.screen, value, (button.x + 10, button.y + 7), TEXT, self.font, button.width - 32)
+            pygame.draw.rect(self.screen, fill, button, border_radius=5)
+            pygame.draw.rect(self.screen, border, button, width=1, border_radius=5)
+            value_font = self.small_font if button.width < 140 else self.font
+            value_y = button.y + (button.height - value_font.get_height()) // 2
+            self._text(
+                self.screen, value, (button.x + 8, value_y), TEXT,
+                value_font, button.width - 28,
+            )
             pygame.draw.lines(
                 self.screen, MUTED, False,
-                ((button.right - 20, button.y + 13), (button.right - 15, button.y + 18),
-                 (button.right - 10, button.y + 13)), 2,
+                ((button.right - 17, button.y + 10), (button.right - 13, button.y + 14),
+                 (button.right - 9, button.y + 10)), 2,
             )
             self.hitboxes.append((key, button))
             if open_menu:
                 dropdown_menu = (key, button, DROPDOWN_OPTIONS[key], value)
-            y += 60
+            if advance:
+                y += 44
 
         def action_button(
             key: str, label: str, accent: tuple[int, int, int] = ACCENT,
-            enabled: bool = True,
+            enabled: bool = True, control_x: int | None = None,
+            control_width: int | None = None, button_height: int = 29,
+            advance: bool = True,
         ) -> None:
             nonlocal y
-            button = pygame.Rect(x, y, width, 34)
+            left = x if control_x is None else control_x
+            button_width = width if control_width is None else control_width
+            button = pygame.Rect(left, y, button_width, button_height)
             highlighted = enabled and self._control_highlighted(key, button)
+            tint = 0.52 if highlighted else 0.32
             fill = (
-                (48, 77, 84) if highlighted
-                else (37, 55, 62) if enabled
-                else (30, 37, 42)
+                tuple(round(PANEL[i] * (1 - tint) + accent[i] * tint) for i in range(3))
+                if enabled else (48, 61, 79)
             )
-            color = (90, 205, 204) if highlighted else accent if enabled else BORDER
-            text_color = TEXT if enabled else (105, 117, 127)
-            pygame.draw.rect(self.screen, fill, button, border_radius=3)
-            pygame.draw.rect(self.screen, color, button, width=1, border_radius=3)
-            self._text(self.screen, label, (button.x + 10, button.y + 8), text_color, self.small_font)
+            text_color = TEXT if enabled else MUTED
+            pygame.draw.rect(self.screen, fill, button, border_radius=5)
+            pygame.draw.rect(
+                self.screen, accent if enabled else BORDER, button,
+                width=1, border_radius=5,
+            )
+            pygame.draw.line(
+                self.screen, accent if enabled else BORDER,
+                (button.x + 5, button.y + 5), (button.x + 5, button.bottom - 5), 2,
+            )
+            label_width = self.small_font.size(label)[0]
+            self._text(
+                self.screen, label,
+                (button.centerx - label_width // 2, button.centery - self.small_font.get_height() // 2),
+                text_color, self.small_font, button.width - 16,
+            )
             if enabled:
                 self.hitboxes.append((key, button))
-            y += 40
+            if advance:
+                y += button_height + 4
 
         def slider(
             key: str, label: str, value_label: str, value: float,
             low: float, high: float, enabled: bool = True,
-        ) -> None:
+            control_x: int | None = None, control_width: int | None = None,
+            advance: bool = True,
+        ) -> int:
             nonlocal y
-            self._text(self.screen, label, (x, y), MUTED, self.small_font)
-            if width < 232:
-                self._text(self.screen, value_label, (x, y + 17), TEXT, self.small_font)
-                track_y = y + 37
-                y += 11
+            left = x if control_x is None else control_x
+            track_width = width if control_width is None else control_width
+            slider_color = SLIDER_COLORS[key]
+            label_width = self.small_font.size(label)[0]
+            value_width = self.value_font.size(value_label)[0]
+            one_line = label_width + value_width + 10 <= track_width - 4
+            if one_line:
+                self._text(
+                    self.screen, label, (left, y), MUTED, self.small_font,
+                    label_width,
+                )
+                self._text(
+                    self.screen, value_label,
+                    (left + track_width - value_width, y), slider_color,
+                    self.value_font, value_width,
+                )
+                track_y = y + 20
+                row_height = 34
             else:
                 self._text(
-                    self.screen, value_label, (x + width - 94, y), TEXT,
-                    self.small_font, 94,
+                    self.screen, label, (left, y), MUTED, self.small_font,
+                    track_width,
                 )
-                track_y = y + 26
-            track = pygame.Rect(x + 2, track_y, width - 4, 8)
+                self._text(
+                    self.screen, value_label, (left, y + 14), slider_color,
+                    self.value_font, track_width,
+                )
+                track_y = y + 30
+                row_height = 43
+            track = pygame.Rect(left + 2, track_y, track_width - 4, 6)
             highlighted = enabled and self._control_highlighted(key, track.inflate(0, 18))
             pygame.draw.rect(
-                self.screen, (33, 54, 60) if highlighted else (19, 26, 31),
-                track, border_radius=4,
+                self.screen, (55, 79, 104) if highlighted else (24, 36, 52),
+                track, border_radius=3,
             )
-            ratio = (value - low) / (high - low)
+            ratio = _clamp((value - low) / (high - low), 0, 1)
             filled = pygame.Rect(track.x, track.y, max(3, int(track.width * ratio)), track.height)
-            pygame.draw.rect(self.screen, ACCENT, filled, border_radius=4)
+            pygame.draw.rect(self.screen, slider_color, filled, border_radius=3)
             knob_x = int(track.x + track.width * ratio)
             pygame.draw.circle(
-                self.screen, (118, 226, 224) if highlighted else TEXT,
-                (knob_x, track.centery), 7,
+                self.screen, TEXT, (knob_x, track.centery), 6,
+            )
+            pygame.draw.circle(
+                self.screen, slider_color, (knob_x, track.centery), 6, 1,
             )
             if enabled:
                 self.hitboxes.append((key, track.inflate(0, 18)))
-            y += 53
+            if advance:
+                y += row_height
+            return row_height
 
-        def toggle(key: str, label: str, enabled: bool) -> None:
+        def toggle(
+            key: str, label: str, enabled: bool,
+            control_x: int | None = None, control_width: int | None = None,
+            advance: bool = True,
+        ) -> None:
             nonlocal y
-            button = pygame.Rect(x, y, width, 32)
+            left = x if control_x is None else control_x
+            button_width = width if control_width is None else control_width
+            button = pygame.Rect(left, y, button_width, 28)
             highlighted = self._control_highlighted(key, button)
+            toggle_color = GREEN if enabled else ACCENT
             pygame.draw.rect(
-                self.screen, (43, 61, 68) if highlighted else (28, 37, 44),
-                button, border_radius=3,
+                self.screen, (62, 93, 112) if highlighted else PANEL_LIGHT,
+                button, border_radius=5,
             )
             pygame.draw.rect(
-                self.screen, ACCENT if highlighted else BORDER,
-                button, width=1, border_radius=3,
+                self.screen, toggle_color if highlighted or enabled else BORDER,
+                button, width=1, border_radius=5,
             )
-            checkbox = pygame.Rect(button.x + 9, button.y + 8, 16, 16)
-            pygame.draw.rect(self.screen, ACCENT if enabled else PANEL_LIGHT, checkbox, border_radius=2)
+            checkbox = pygame.Rect(button.x + 7, button.y + 7, 14, 14)
+            pygame.draw.rect(self.screen, toggle_color if enabled else BG, checkbox, border_radius=3)
             if enabled:
                 pygame.draw.lines(
                     self.screen, TEXT, False,
-                    ((checkbox.x + 3, checkbox.y + 8), (checkbox.x + 7, checkbox.y + 12),
-                     (checkbox.x + 13, checkbox.y + 4)), 2,
+                    ((checkbox.x + 2, checkbox.y + 7), (checkbox.x + 5, checkbox.y + 10),
+                     (checkbox.x + 11, checkbox.y + 3)), 2,
                 )
-            self._text(self.screen, label, (checkbox.right + 8, button.y + 7), TEXT, self.small_font)
+            self._text(
+                self.screen, label, (checkbox.right + 7, button.y + 7),
+                TEXT, self.small_font, button.width - 34,
+            )
             self.hitboxes.append((key, button))
-            y += 38
+            if advance:
+                y += 32
 
-        section("Algorithm")
+        def compact_location(cell: Cell | None) -> str:
+            return "Not set" if cell is None else f"Grid ({cell[0]}, {cell[1]})"
+
+        section("Algorithm", BLUE)
         dropdown("algorithm", "Algorithm selection", self.config.algorithm)
-        section("Mission configuration")
+        section("Mission", ACCENT)
         can_change_mission = not self.simulator.is_active
-        action_button("set_pickup", "Set Pickup Location", BLUE, can_change_mission)
-        pickup_text = self._location_label(self.config.pickup)
-        self._text(self.screen, pickup_text, (x + 2, y), MUTED, self.small_font, width)
-        y += 22
-        action_button("set_dropoff", "Set Drop-off Location", AMBER, can_change_mission)
-        dropoff_text = self._location_label(self.config.dropoff)
-        self._text(self.screen, dropoff_text, (x + 2, y), MUTED, self.small_font, width)
-        y += 24
-        slider(
-            "weight", "Package weight",
-            f"{self.config.package_weight:.1f} kg", self.config.package_weight,
-            0.5, 8.0, can_change_mission,
+        column_gap = 8
+        column_width = (width - column_gap) // 2
+        second_column_x = x + column_width + column_gap
+        action_button(
+            "set_pickup", "Pickup", BLUE, can_change_mission,
+            x, column_width, advance=False,
         )
-        slider(
-            "battery", "Initial battery capacity",
-            f"{self.config.battery_capacity}%", self.config.battery_capacity,
-            20, 100, can_change_mission,
+        action_button(
+            "set_dropoff", "Drop-off", AMBER, can_change_mission,
+            second_column_x, column_width, advance=False,
         )
-        section("Weather")
-        dropdown("weather", "Conditions", self.config.weather)
-        slider("wind_speed", "Wind speed", f"{self.config.wind_speed} km/h", self.config.wind_speed, 0, 60)
-        dropdown("wind_direction", "Wind direction", self.config.wind_direction)
+        y += 33 + vertical_gap
+        self._text(
+            self.screen, compact_location(self.config.pickup), (x + 3, y),
+            MUTED, self.small_font, column_width - 6,
+        )
+        self._text(
+            self.screen, compact_location(self.config.dropoff),
+            (second_column_x + 3, y), MUTED, self.small_font, column_width - 6,
+        )
+        y += 18 + vertical_gap
+        mission_slider_height = max(
+            slider(
+                "weight", "Package", f"{self.config.package_weight:.1f} kg",
+                self.config.package_weight, 0.5, 8.0, can_change_mission,
+                x, column_width, advance=False,
+            ),
+            slider(
+                "battery", "Battery", f"{self.config.battery_capacity}%",
+                self.config.battery_capacity, 20, 100, can_change_mission,
+                second_column_x, column_width, advance=False,
+            ),
+        )
+        y += mission_slider_height
 
-        section("Dynamic obstacles")
-        toggle("birds", "Enable moving birds", self.config.moving_birds)
-        toggle("other_drones", "Enable other moving drones", self.config.other_drones)
-        section("Simulation controls")
+        section("Weather", AMBER)
+        dropdown("weather", "Conditions", self.config.weather)
+        y += vertical_gap
+        if column_width < 95:
+            wind_slider_height = slider(
+                "wind_speed", "Wind speed", f"{self.config.wind_speed} km/h",
+                self.config.wind_speed, 0, 60, control_width=width, advance=False,
+            )
+            y += wind_slider_height
+            dropdown("wind_direction", "Wind direction", self.config.wind_direction)
+        else:
+            wind_slider_height = slider(
+                "wind_speed", "Wind speed", f"{self.config.wind_speed} km/h",
+                self.config.wind_speed, 0, 60, control_x=x,
+                control_width=column_width, advance=False,
+            )
+            dropdown(
+                "wind_direction", "Direction", self.config.wind_direction,
+                second_column_x, column_width, advance=False,
+            )
+            y += max(wind_slider_height, 44)
+
+        section("Dynamic obstacles", PURPLE)
+        toggle(
+            "birds", "Birds", self.config.moving_birds,
+            x, column_width, advance=False,
+        )
+        toggle(
+            "other_drones", "Drones", self.config.other_drones,
+            second_column_x, column_width, advance=False,
+        )
+        y += 32 + vertical_gap
+
+        section("Simulation controls", GREEN)
         status = self.simulator.status
         action_button(
-            "start", "Start Simulation", BLUE,
-            status in ("idle", "aborted"),
+            "start", "Start mission", BLUE, status in ("idle", "aborted"),
+            button_height=30,
         )
-        action_button("pause", "Pause", AMBER, status in ("running", "waiting"))
-        action_button("resume", "Resume", GREEN, status == "paused")
-        action_button("reset_sim", "Reset Simulation", ACCENT, status != "idle")
-        action_button("reset", "Reset settings")
-        self._text(
-            self.screen, "Genetic Algorithm and Simulated Annealing are not implemented.",
-            (x, y + 2), MUTED, self.small_font, width,
+        action_button(
+            "pause", "Pause", AMBER, status in ("running", "waiting"),
+            x, column_width, advance=False,
         )
-        y += 24
+        action_button(
+            "resume", "Resume", GREEN, status == "paused",
+            second_column_x, column_width, advance=False,
+        )
+        y += 33 + vertical_gap
+        action_button(
+            "reset_sim", "Reset sim", PURPLE, status != "idle",
+            x, column_width, advance=False,
+        )
+        action_button(
+            "reset", "Defaults", RED,
+            control_x=second_column_x, control_width=column_width,
+            advance=False,
+        )
+        y += 33
         if dropdown_menu is not None:
             dropdown_key, button, options, selected_value = dropdown_menu
             menu_height = len(options) * 28
@@ -447,36 +583,40 @@ class DronePlannerApp:
     def _draw_map(self, rect: pygame.Rect) -> None:
         self._panel(
             rect, "City environment",
-            "Right-drag to rotate • up/down for top/side view",
+            "Top-down city grid • right-drag to rotate",
         )
         right_label = f"{self.city.columns} × {self.city.rows} GRID"
         self._text(
             self.screen, right_label, (rect.right - 103, rect.y + 20), MUTED,
             self.small_font,
         )
-        _, legend_rows = self._legend_layout(rect.width)
-        legend_space = 40 + legend_rows * 20
         map_area = pygame.Rect(
-            rect.x + 12, rect.y + 64, rect.width - 24,
-            rect.height - 64 - legend_space - 20,
+            rect.x + 12, rect.y + 64, rect.width - 24, rect.height - 76,
         )
         self.map_view_rect = map_area
         pygame.draw.rect(self.screen, (27, 38, 45), map_area, border_radius=3)
         pygame.draw.rect(self.screen, BORDER, map_area, width=1, border_radius=3)
 
-        min_x, max_x, min_y, max_y = self._city_projection_bounds()
-        width_scale = (map_area.width - 24) / max(1.0, max_x - min_x)
-        height_scale = (map_area.height - 32) / max(1.0, max_y - min_y)
-        self.tile_width = max(1.0, min(width_scale, height_scale))
-        self.tile_height = self.tile_width * self.camera_tilt
-        origin_x = map_area.centerx - (min_x + max_x) * self.tile_width / 2
-        y_origin = map_area.centery - (min_y + max_y) * self.tile_width / 2
+        available_width = max(1, map_area.width - 16)
+        available_height = max(1, map_area.height - 16)
+        cell_width_ratio = (
+            available_width / self.city.columns
+        ) / (
+            available_height / self.city.rows
+        )
+        min_x, max_x, min_y, max_y = self._city_projection_bounds(cell_width_ratio)
+        width_scale = available_width / max(1.0, max_x - min_x)
+        height_scale = available_height / max(1.0, max_y - min_y)
+        scale = min(width_scale, height_scale)
+        self.tile_width = max(1.0, cell_width_ratio * scale)
+        self.tile_height = max(1.0, scale)
+        origin_x = map_area.centerx - (min_x + max_x) * scale / 2
+        y_origin = map_area.centery - (min_y + max_y) * scale / 2
         self.map_origin = (origin_x, y_origin)
 
         for row in range(self.city.rows):
             for col in range(self.city.columns):
                 cell = (col, row)
-                center = self._project_position(cell)
                 diamond = self._cell_polygon(cell)
                 if self.city.is_road(cell):
                     color = CITY_ROAD
@@ -487,23 +627,7 @@ class DronePlannerApp:
                 else:
                     color = CITY_BASE
                 pygame.draw.polygon(self.screen, color, diamond)
-                pygame.draw.polygon(self.screen, (145, 158, 153), diamond, width=1)
-                if self.city.is_road(cell):
-                    if row in self.city.road_rows:
-                        first = self._project_position(
-                            (col - 0.25, row - 0.25)
-                        )
-                        second = self._project_position(
-                            (col + 0.25, row + 0.25)
-                        )
-                    else:
-                        first = self._project_position(
-                            (col + 0.25, row - 0.25)
-                        )
-                        second = self._project_position(
-                            (col - 0.25, row + 0.25)
-                        )
-                    pygame.draw.line(self.screen, (184, 176, 132), first, second, 1)
+                pygame.draw.polygon(self.screen, (98, 116, 113), diamond, width=1)
 
         self._draw_restricted_zones()
         ordered_buildings = sorted(
@@ -514,7 +638,6 @@ class DronePlannerApp:
             self._draw_building(building)
         self._draw_restricted_zone_labels()
         self._draw_trees()
-        self._draw_wind_indicator()
         self._draw_weather()
         self._draw_birds()
         self._draw_other_drones()
@@ -524,7 +647,6 @@ class DronePlannerApp:
         self._draw_location_marker(self.config.pickup, "PICKUP", BLUE)
         self._draw_location_marker(self.config.dropoff, "DROP-OFF", AMBER)
         self._draw_hover()
-        self._draw_legend(rect)
 
     def _project_position(self, position: tuple[float, float]) -> Point:
         return project_grid_cell(
@@ -538,7 +660,9 @@ class DronePlannerApp:
             self.camera_rotation,
         )
 
-    def _city_projection_bounds(self) -> tuple[float, float, float, float]:
+    def _city_projection_bounds(
+        self, cell_width_ratio: float = 1.0,
+    ) -> tuple[float, float, float, float]:
         corners = (
             (-0.5, -0.5),
             (self.city.columns - 0.5, -0.5),
@@ -547,30 +671,11 @@ class DronePlannerApp:
         )
         points = [
             project_grid_vertex(
-                col, row, (0.0, 0.0), 1.0, self.camera_tilt,
+                col, row, (0.0, 0.0), cell_width_ratio, 1.0,
                 self.camera_rotation,
             )
             for col, row in corners
         ]
-        flight_height = max(
-            1.25,
-            max(building.height for building in self.city.buildings) / 46 + 0.3,
-        )
-        flight_points = [(x, y - flight_height - 0.25) for x, y in points]
-        points.extend(flight_points)
-        for building in self.city.buildings:
-            left = building.col - 0.5
-            top = building.row - 0.5
-            right = building.col + building.width - 0.5
-            bottom = building.row + building.depth - 0.5
-            for col, row in (
-                (left, top), (right, top), (right, bottom), (left, bottom)
-            ):
-                x, y = project_grid_vertex(
-                    col, row, (0.0, 0.0), 1.0, self.camera_tilt,
-                    self.camera_rotation,
-                )
-                points.append((x, y - building.height / 46))
         return (
             min(point[0] for point in points),
             max(point[0] for point in points),
@@ -623,114 +728,41 @@ class DronePlannerApp:
         ]
 
     def _draw_building(self, building: Building) -> None:
-        base = self._building_corners(building)
-        height = round(building.height * self.tile_width / 46)
-        roof = [(point[0], point[1] - height) for point in base]
-        base_color = building.color
-        left_color = tuple(max(0, component - 36) for component in base_color)
-        right_color = tuple(max(0, component - 20) for component in base_color)
-        pygame.draw.polygon(self.screen, left_color, (roof[1], roof[2], base[2], base[1]))
-        pygame.draw.polygon(self.screen, right_color, (roof[2], roof[3], base[3], base[2]))
-        pygame.draw.polygon(self.screen, base_color, roof)
-        pygame.draw.polygon(self.screen, (211, 221, 220), roof, width=2)
-        for start, end in ((1, 2), (2, 3)):
-            if building.kind == "warehouse":
-                self._draw_loading_bay(base[start], base[end], height)
-            else:
-                self._draw_wall_windows(base[start], base[end], height, start == 2)
-        for corner in roof:
-            pygame.draw.circle(self.screen, (222, 230, 229), (int(corner[0]), int(corner[1])), 2)
-        if building.kind == "warehouse":
-            vent_center = (
-                round(sum(point[0] for point in roof) / 4),
-                round(sum(point[1] for point in roof) / 4),
+        footprint = self._building_corners(building)
+        base_color = BUILDING_COLORS.get(building.kind, building.color)
+        pygame.draw.polygon(self.screen, base_color, footprint)
+        pygame.draw.polygon(self.screen, (73, 91, 92), footprint, width=2)
+        inset = [
+            (
+                point[0] + (sum(p[0] for p in footprint) / 4 - point[0]) * 0.12,
+                point[1] + (sum(p[1] for p in footprint) / 4 - point[1]) * 0.12,
             )
+            for point in footprint
+        ]
+        pygame.draw.polygon(self.screen, (205, 215, 210), inset, width=1)
+        if building.kind == "warehouse":
+            vent_center = tuple(round(sum(point[i] for point in footprint) / 4) for i in (0, 1))
             pygame.draw.rect(
                 self.screen, (117, 132, 135),
-                pygame.Rect(vent_center[0] - 5, vent_center[1] - 3, 10, 6),
+                pygame.Rect(vent_center[0] - 5, vent_center[1] - 5, 10, 10),
             )
             pygame.draw.line(
                 self.screen, (216, 223, 219),
-                (vent_center[0] - 5, vent_center[1] - 4),
-                (vent_center[0] + 5, vent_center[1] - 4), 1,
+                (vent_center[0] - 5, vent_center[1] - 5),
+                (vent_center[0] + 5, vent_center[1] - 5), 1,
             )
-
-    def _draw_wall_windows(self, start: Point, end: Point, height: int, narrower: bool) -> None:
-        count = 2 if narrower else 3
-        for row_index in range(max(2, min(4, height // 25))):
-            vertical = 0.25 + row_index * 0.19
-            for column_index in range(count):
-                center_t = (column_index + 0.5) / count
-                half_t = 0.11 if count == 2 else 0.085
-                low_t = center_t - half_t
-                high_t = center_t + half_t
-                top_y = height * (1 - vertical) - 7
-                bottom_y = top_y + 10
-                points = []
-                for t, rise in (
-                    (low_t, top_y), (high_t, top_y),
-                    (high_t, bottom_y), (low_t, bottom_y),
-                ):
-                    points.append((
-                        start[0] + (end[0] - start[0]) * t,
-                        start[1] + (end[1] - start[1]) * t - rise,
-                    ))
-                pygame.draw.polygon(self.screen, (98, 137, 151), points)
-                pygame.draw.polygon(self.screen, (205, 216, 217), points, width=1)
-
-    def _draw_loading_bay(self, start: Point, end: Point, height: int) -> None:
-        points = []
-        for t, rise in (
-            (0.32, height * 0.62), (0.68, height * 0.62),
-            (0.68, height * 0.12), (0.32, height * 0.12),
-        ):
-            points.append((
-                start[0] + (end[0] - start[0]) * t,
-                start[1] + (end[1] - start[1]) * t - rise,
-            ))
-        pygame.draw.polygon(self.screen, (91, 108, 111), points)
-        pygame.draw.polygon(self.screen, (205, 211, 204), points, width=1)
-        for divider in (0.42, 0.5, 0.58):
-            x = start[0] + (end[0] - start[0]) * divider
-            y_top = start[1] + (end[1] - start[1]) * divider - height * 0.62
-            y_bottom = start[1] + (end[1] - start[1]) * divider - height * 0.12
-            pygame.draw.line(self.screen, (143, 157, 157), (x, y_top), (x, y_bottom), 1)
 
     def _draw_trees(self) -> None:
         for cell in self.city.trees:
             center = self._project_position(cell)
             x, y = int(center[0]), int(center[1])
-            pygame.draw.line(self.screen, (105, 92, 72), (x, y + 4), (x, y + 10), 3)
-            radius = max(5, int(self.tile_width * 0.17))
+            radius = max(3, int(self.tile_width * 0.22))
             pygame.draw.circle(self.screen, (75, 120, 87), (x, y), radius)
-            pygame.draw.circle(self.screen, (101, 146, 104), (x - 3, y - 3), max(3, radius - 3))
+            pygame.draw.circle(self.screen, (101, 146, 104), (x - 2, y - 2), max(2, radius - 2))
 
     def _draw_delivery_drone(self) -> None:
         center = self._project_position(self.simulator.position)
-        if self.simulator.status != "idle":
-            air_center = self._project_air_position(self.simulator.position)
-            pygame.draw.line(
-                self.screen, ROUTE_OUTLINE, center, air_center, 3,
-            )
-            pygame.draw.line(
-                self.screen, ROUTE_COLOR, center, air_center, 1,
-            )
         self._draw_quadcopter(center, ACCENT, self.simulator.carries_parcel)
-
-    def _drone_flight_height(self) -> float:
-        tallest_building = max(
-            building.height * self.tile_width / 46
-            for building in self.city.buildings
-        )
-        return max(
-            self.tile_width * 1.25, tallest_building + self.tile_width * 0.3
-        )
-
-    def _project_air_position(
-        self, position: tuple[float, float], size_factor: float = 1.0,
-    ) -> Point:
-        ground_x, ground_y = self._project_position(position)
-        return ground_x, ground_y - self._drone_flight_height() * size_factor
 
     def _draw_route(self) -> None:
         if self.simulator.status == "idle":
@@ -748,16 +780,16 @@ class DronePlannerApp:
             )
 
         traveled = [
-            self._project_air_position(cell)
+            self._project_position(cell)
             for cell in self.simulator.traveled_cells
         ]
         if len(traveled) > 1:
             draw_route_line(traveled, 4)
         if self.simulator.path:
-            current = self._project_air_position(self.simulator.position)
+            current = self._project_position(self.simulator.position)
             points = [current]
             points.extend(
-                self._project_air_position(cell)
+                self._project_position(cell)
                 for cell in self.simulator.path[self.simulator.path_index + 1:]
             )
             if len(points) > 1:
@@ -788,70 +820,42 @@ class DronePlannerApp:
         carries_parcel: bool,
         size_factor: float = 1.0,
     ) -> None:
-        scale = max(0.7, self.tile_width / 46) * size_factor
-        ground_x, ground_y = ground_point
-        x = int(ground_x)
-        flight_height = self._drone_flight_height() * size_factor
-        arm_x = max(9, round(self.tile_width * 0.3 * size_factor))
-        arm_y = max(5, round(arm_x * 0.55))
-        y = int(ground_y - flight_height)
+        scale = max(0.6, self.tile_width / 42) * size_factor
+        x, y = map(int, ground_point)
+        arm_x = max(5, round(self.tile_width * 0.24 * size_factor))
+        arm_y = max(5, round(self.tile_height * 0.24 * size_factor))
         rotor_points = (
             (x - arm_x, y - arm_y), (x + arm_x, y - arm_y),
             (x - arm_x, y + arm_y), (x + arm_x, y + arm_y),
         )
 
-        pygame.draw.ellipse(
-            self.screen, (90, 101, 96),
-            pygame.Rect(x - arm_x - 8, int(ground_y - 4), arm_x * 2 + 16, 9),
-        )
         for rotor_x, rotor_y in rotor_points:
             pygame.draw.line(self.screen, (39, 54, 57), (x, y), (rotor_x, rotor_y), 3)
-            pygame.draw.ellipse(
-                self.screen, (33, 49, 52),
-                pygame.Rect(rotor_x - 7 * scale, rotor_y - 2 * scale, 14 * scale, 4 * scale),
-                2,
-            )
             pygame.draw.circle(
                 self.screen, color, (rotor_x, rotor_y), max(3, round(3 * scale))
             )
+            pygame.draw.circle(
+                self.screen, (33, 49, 52), (rotor_x, rotor_y),
+                max(4, round(5 * scale)), 1,
+            )
 
-        body = (
-            (x, y - 5 * scale), (x + 9 * scale, y),
-            (x, y + 5 * scale), (x - 9 * scale, y),
-        )
+        body_radius = max(4, round(5 * scale))
+        body = ((x, y - body_radius), (x + body_radius, y),
+                (x, y + body_radius), (x - body_radius, y))
         pygame.draw.polygon(self.screen, (42, 59, 62), body)
         pygame.draw.polygon(self.screen, color, body, width=2)
         pygame.draw.circle(self.screen, (222, 231, 227), (x, y), max(2, round(2 * scale)))
 
         if carries_parcel:
-            box_top = int(y + 8 * scale)
-            box_width = max(14, round(18 * scale))
-            box_height = max(12, round(13 * scale))
-            pygame.draw.line(self.screen, (48, 62, 64), (x, y + 5), (x, box_top), 2)
-            top = (
-                (x, box_top - 4 * scale),
-                (x + box_width / 2, box_top - 1 * scale),
-                (x, box_top + 2 * scale),
-                (x - box_width / 2, box_top - 1 * scale),
+            parcel_size = max(5, round(8 * scale))
+            pygame.draw.rect(
+                self.screen, (218, 180, 124),
+                pygame.Rect(x - parcel_size // 2, y + body_radius + 1, parcel_size, parcel_size),
             )
-            front = (
-                top[3], top[2],
-                (top[2][0], top[2][1] + box_height),
-                (top[3][0], top[3][1] + box_height),
-            )
-            side = (
-                top[2], top[1],
-                (top[1][0], top[1][1] + box_height),
-                (top[2][0], top[2][1] + box_height),
-            )
-            pygame.draw.polygon(self.screen, (188, 143, 88), front)
-            pygame.draw.polygon(self.screen, (153, 111, 67), side)
-            pygame.draw.polygon(self.screen, (218, 180, 124), top)
-            pygame.draw.polygon(self.screen, (91, 77, 60), front, width=1)
-            pygame.draw.polygon(self.screen, (91, 77, 60), side, width=1)
-            pygame.draw.line(
-                self.screen, (237, 211, 165),
-                (x, box_top), (x, box_top + box_height), 2,
+            pygame.draw.rect(
+                self.screen, (91, 77, 60),
+                pygame.Rect(x - parcel_size // 2, y + body_radius + 1, parcel_size, parcel_size),
+                1,
             )
 
     def _draw_birds(self) -> None:
@@ -867,7 +871,7 @@ class DronePlannerApp:
                 continue
             ground = self._project_position(obstacle.position)
             x = round(ground[0])
-            y = round(ground[1] - self.map_view_rect.height * 0.22)
+            y = round(ground[1])
             y += int(4 * sin(seconds * 2.4 + index))
             flap = int(7 * sin(seconds * 9 + index * 2))
             wing = max(12, round(19 * scale))
@@ -937,36 +941,6 @@ class DronePlannerApp:
             cloud_label.width - 10,
         )
 
-    def _draw_wind_indicator(self) -> None:
-        area = self.map_view_rect
-        badge = pygame.Rect(area.x + 10, area.y + 10, 185, 36)
-        pygame.draw.rect(self.screen, (31, 45, 51), badge, border_radius=3)
-        pygame.draw.rect(self.screen, (92, 116, 121), badge, width=1, border_radius=3)
-        short_direction = {
-            "North": "N", "North-East": "NE", "East": "E",
-            "South-East": "SE", "South": "S", "South-West": "SW",
-            "West": "W", "North-West": "NW",
-        }[self.config.wind_direction]
-        self._text(
-            self.screen, f"WIND {self.config.wind_speed} km/h {short_direction}",
-            (badge.x + 8, badge.y + 11), TEXT, self.small_font, 116,
-        )
-
-        angle = radians(
-            DIRECTION_DEGREES[self.config.wind_direction] + self.camera_rotation
-        )
-        center = (badge.right - 18, badge.centery)
-        direction = (sin(angle), -cos(angle))
-        tip = (center[0] + direction[0] * 10, center[1] + direction[1] * 10)
-        pygame.draw.line(self.screen, WIND_COLOR, center, tip, 2)
-        for turn in (-2.45, 2.45):
-            wing_x = direction[0] * cos(turn) - direction[1] * sin(turn)
-            wing_y = direction[0] * sin(turn) + direction[1] * cos(turn)
-            pygame.draw.line(
-                self.screen, WIND_COLOR, tip,
-                (tip[0] + wing_x * 6, tip[1] + wing_y * 6), 2,
-            )
-
     def _draw_location_marker(self, cell: Cell | None, label: str, color: tuple[int, int, int]) -> None:
         if cell is None:
             return
@@ -986,223 +960,324 @@ class DronePlannerApp:
     def _draw_hover(self) -> None:
         if self.hovered_cell is None:
             return
-        center = self._project_position(self.hovered_cell)
-        color = ACCENT if self.city.is_walkable(self.hovered_cell) else RED
+        cell = self.hovered_cell
+        walkable = self.city.is_walkable(cell)
+        color = ACCENT if walkable else RED
         pygame.draw.polygon(
-            self.screen, color, self._cell_polygon(self.hovered_cell), width=3
+            self.screen, color, self._cell_polygon(cell), width=3
         )
-        col, row = self.hovered_cell
-        text = f"Grid ({col}, {row}) • {'valid' if self.city.is_walkable(self.hovered_cell) else 'blocked'}"
-        self._text(self.screen, text, (self.map_view_rect.x + 8, self.map_view_rect.bottom - 21), TEXT, self.small_font)
-
-    def _legend_layout(self, width: int) -> tuple[int, int]:
-        columns = 6 if width >= 660 else 4 if width >= 470 else 3
-        items = 14
-        return columns, (items + columns - 1) // columns
-
-    def _draw_legend(self, rect: pygame.Rect) -> None:
-        columns, rows = self._legend_layout(rect.width)
-        y = rect.bottom - (50 + (rows - 1) * 20)
-        x = rect.x + 17
-        self._text(self.screen, "MAP LEGEND", (x, y), MUTED, self.small_font)
-        y += 25
-        items = (
-            ("Homes / offices", (154, 168, 172)),
-            ("Warehouse", (165, 169, 163)),
-            ("Road", CITY_ROAD),
-            ("Tree / park", CITY_PARK),
-            ("No-fly zone", RED),
-            ("Pickup", BLUE),
-            ("Drop-off", AMBER),
-            ("Drone depot", ACCENT),
-            ("Delivery drone", ACCENT),
-            ("Other drones", (206, 153, 78)),
-            ("Birds", BIRD_COLOR),
-            ("Rain / cloud", (130, 149, 161)),
-            ("Wind direction", WIND_COLOR),
-            ("A* route", ROUTE_COLOR),
+        lines = self._hover_details(cell, walkable)
+        tooltip_width = min(
+            max(190, max(self.small_font.size(line)[0] for line in lines) + 18),
+            max(1, self.map_view_rect.width - 12),
         )
-        gap = (rect.width - 34) / columns
-        for index, (label, color) in enumerate(items):
-            row, column = divmod(index, columns)
-            item_x = x + column * gap
-            item_y = y + row * 20
-            pygame.draw.rect(self.screen, color, (item_x, item_y + 3, 10, 10), border_radius=2)
+        tooltip_height = 12 + len(lines) * 19
+        mouse_x, mouse_y = pygame.mouse.get_pos()
+        tooltip_x = mouse_x + 14
+        tooltip_y = mouse_y + 14
+        if tooltip_x + tooltip_width > self.map_view_rect.right - 6:
+            tooltip_x = mouse_x - tooltip_width - 14
+        if tooltip_y + tooltip_height > self.map_view_rect.bottom - 6:
+            tooltip_y = mouse_y - tooltip_height - 14
+        tooltip_x = int(_clamp(
+            tooltip_x, self.map_view_rect.left + 6,
+            self.map_view_rect.right - tooltip_width - 6,
+        ))
+        tooltip_y = int(_clamp(
+            tooltip_y, self.map_view_rect.top + 6,
+            self.map_view_rect.bottom - tooltip_height - 6,
+        ))
+        tooltip = pygame.Rect(tooltip_x, tooltip_y, tooltip_width, tooltip_height)
+        pygame.draw.rect(self.screen, (24, 33, 40), tooltip, border_radius=4)
+        pygame.draw.rect(self.screen, color, tooltip, width=1, border_radius=4)
+        for line_index, line in enumerate(lines):
             self._text(
-                self.screen, label, (int(item_x + 15), item_y), MUTED,
-                self.small_font, int(gap - 18),
+                self.screen, line, (tooltip.x + 8, tooltip.y + 6 + line_index * 19),
+                TEXT if line_index == 0 else MUTED, self.small_font,
+                tooltip.width - 16,
             )
 
-    def _draw_telemetry(self, rect: pygame.Rect) -> None:
-        status = self.simulator.status
-        subtitle = "Live simulation values" if status != "idle" else "Awaiting an A* mission"
-        self._panel(rect, "Live telemetry", subtitle)
-        x = rect.x + 16
-        width = rect.width - 32
-        y = rect.y + 72
-
-        def group(title: str) -> None:
-            nonlocal y
-            self._text(self.screen, title.upper(), (x, y), ACCENT, self.small_font)
-            y += 23
-
-        def row(label: str, value: str, value_color: tuple[int, int, int] = TEXT) -> None:
-            nonlocal y
-            self._text(self.screen, label, (x, y), MUTED, self.small_font, width * 0.53)
-            self._text(
-                self.screen, value, (x + int(width * 0.52), y), value_color,
-                self.small_font, int(width * 0.48),
+    def _hover_details(self, cell: Cell, walkable: bool) -> tuple[str, ...]:
+        col, row = cell
+        if self.city.is_building(cell):
+            building = next(
+                item for item in self.city.buildings if cell in item.cells()
             )
-            y += 27
+            description = f"{building.kind.title()} building"
+        elif self.city.is_restricted(cell):
+            description = "No-fly zone"
+        elif self.city.is_road(cell):
+            description = "Road"
+        elif cell in self.city.trees:
+            description = "Tree"
+        elif cell in self.city.green_spaces:
+            description = "Park"
+        else:
+            description = "Open cell"
 
-        group("Mission configuration")
-        row("Pickup", self._location_label(self.config.pickup))
-        row("Drop-off", self._location_label(self.config.dropoff))
-        pygame.draw.line(self.screen, BORDER, (x, y + 1), (x + width, y + 1))
-        y += 17
-        group("Live readings")
-        battery = (
-            self.config.battery_capacity
-            if status == "idle" else self.simulator.battery_remaining
-        )
-        row("Battery remaining", f"{battery:.1f}%")
-        row("Package weight", f"{self.config.package_weight:.1f} kg")
-        row("Weather", self.config.weather)
-        row(
-            "Wind",
-            f"{self.config.wind_speed} km/h {self.config.wind_direction}",
-        )
-        pygame.draw.line(self.screen, BORDER, (x, y + 1), (x + width, y + 1))
-        y += 17
-        group("Simulation metrics")
-        position = self.simulator.position
-        position_label = (
-            "Not started" if status == "idle"
-            else f"({position[0]:.1f}, {position[1]:.1f})"
-        )
-        status_label = {
-            "idle": "Ready",
-            "running": "In flight",
-            "paused": "Paused",
-            "waiting": "Waiting safely",
-            "delivered": "Delivered",
-            "aborted": "Aborted",
-        }[status]
-        row("Drone position", position_label, MUTED if status == "idle" else TEXT)
-        row(
-            "Delivery status", status_label,
-            GREEN if status == "delivered" else AMBER if status in ("running", "waiting") else TEXT,
-        )
-        row(
-            "Distance travelled",
-            "N/A" if status == "idle" else f"{self.simulator.distance_meters:.0f} m",
-            MUTED if status == "idle" else TEXT,
-        )
-        row(
-            "Delivery time",
-            "N/A" if status == "idle" else f"{self.simulator.elapsed_seconds / 60:.1f} min",
-            MUTED if status == "idle" else TEXT,
-        )
-        row(
-            "Replannings",
-            "N/A" if status == "idle" else str(self.simulator.replanning_count),
-            MUTED if status == "idle" else TEXT,
-        )
-        remaining = max(20, rect.bottom - 20 - y)
-        explanation = "Bird and drone tracks use the grid and can trigger safe route replanning."
-        self._draw_wrapped_text(explanation, x, y + 6, width, remaining, MUTED)
+        lines = [f"Cell ({col}, {row}) • {description}"]
+        if not walkable:
+            lines.extend(("Traversal: blocked", "Step cost: unavailable"))
+            return tuple(lines)
+        lines.append("Traversal: open")
 
-    def _draw_wrapped_text(
-        self, message: str, x: int, y: int, width: int, height: int,
-        color: tuple[int, int, int],
-    ) -> None:
-        words = message.split()
-        lines: list[str] = []
-        current = ""
-        for word in words:
-            candidate = f"{current} {word}".strip()
-            if self.small_font.size(candidate)[0] > width and current:
-                lines.append(current)
-                current = word
-            else:
-                current = candidate
-        if current:
-            lines.append(current)
-        for line in lines[:max(1, height // 18)]:
-            self._text(self.screen, line, (x, y), color, self.small_font, width)
-            y += 18
+        active_statuses = ("running", "paused", "waiting", "delivered")
+        mission_active = self.simulator.status in active_statuses
+        params = self.simulator.params if mission_active else self._mission_parameters()
+        package_weight = (
+            params.package_weight_kg
+            if not mission_active or self.simulator.carries_parcel
+            or self.simulator.status == "delivered"
+            else 0.0
+        )
+        weight_error = validate_package_weight(package_weight, allow_empty=True)
+        if params.weather == "Heavy Rain":
+            lines.append("Step cost: unavailable in heavy rain")
+            return tuple(lines)
+        if weight_error is not None:
+            lines.append("Step cost: unavailable for this package weight")
+            return tuple(lines)
+
+        neighbor_offsets = ((0, -1), (1, 0), (0, 1), (-1, 0))
+        adjacent_costs = []
+        for delta_col, delta_row in neighbor_offsets:
+            neighbor = (col + delta_col, row + delta_row)
+            if self.city.is_walkable(neighbor):
+                adjacent_costs.append(
+                    movement_cost(
+                        cell, neighbor, params.weather, params.wind_speed_kmh,
+                        params.wind_direction, package_weight,
+                    ).route_cost
+                )
+        if adjacent_costs:
+            average_cost = sum(adjacent_costs) / len(adjacent_costs)
+            lines.append(f"Average adjacent step cost: {average_cost:.2f}")
+        else:
+            lines.append("Step cost: no open adjacent cells")
+
+        if mission_active:
+            for index, route_cell in enumerate(self.simulator.path):
+                if route_cell != cell:
+                    continue
+                if index == 0:
+                    lines.append("Active route: current cell")
+                else:
+                    route_step = movement_cost(
+                        self.simulator.path[index - 1], cell,
+                        params.weather, params.wind_speed_kmh,
+                        params.wind_direction, package_weight,
+                    )
+                    lines.append(f"Active route step cost: {route_step.route_cost:.2f}")
+                break
+        return tuple(lines)
 
     def _draw_comparison(self, rect: pygame.Rect) -> None:
-        self._panel(
-            rect, "Algorithm performance comparison",
-            "Measured A* results • other algorithms are not implemented.",
+        narrow = rect.width < 270
+        planner_names = ("A* Search", "Genetic Algorithm", "Simulated Annealing")
+        compare_all_mode = (
+            self.compare_all_running
+            or bool(self.compare_all_results)
+            or self.config.algorithm == "Compare All"
         )
-        columns = (
-            ("Metric", 0.36),
-            ("A* Search", 0.20),
-            ("Genetic Algorithm", 0.24),
-            ("Simulated Annealing", 0.20),
+        display_planners = (
+            planner_names if compare_all_mode else (self.config.algorithm,)
         )
-        x = rect.x + 17
-        total_width = rect.width - 34
-        y = rect.y + 69
-        heights = 24
-        xpos = x
-        for label, fraction in columns:
-            self._text(self.screen, label, (xpos, y), TEXT, self.bold_font, int(total_width * fraction) - 8)
-            xpos += int(total_width * fraction)
-        pygame.draw.line(self.screen, BORDER, (x, y + heights), (rect.right - 17, y + heights))
-        result = self.simulator.result
-        if self.simulator.status == "idle":
-            success_label = "Pending"
-            a_star_values = ("Pending",) * 7
+        if compare_all_mode and self.compare_all_running:
+            subtitle = "Running algorithms one by one." if narrow else (
+                "Each algorithm runs a full delivery in turn."
+            )
+        elif compare_all_mode and self.compare_all_results:
+            subtitle = "Measured sequential results." if narrow else (
+                "Measured results from sequential deliveries."
+            )
+        elif compare_all_mode:
+            subtitle = "Run Compare All to compare routes."
+        elif (
+            self.simulator.status == "delivered"
+            and self.simulator.params.algorithm == self.config.algorithm
+        ):
+            subtitle = "Measured delivery results."
         else:
-            success_label = (
-                "Yes" if result.delivery_success
-                else "Pending" if self.simulator.status in ("running", "paused", "waiting")
-                else "No"
-            )
-            a_star_values = (
-                f"{result.distance_meters:.0f} m",
-                f"{result.route_cost:.2f}",
-                f"{result.battery_consumed_percent:.1f}%",
-                f"{result.planner_time_seconds:.4f} s",
-                f"{result.delivery_time_minutes:.1f} min",
-                str(result.replanning_count),
-                str(result.collisions),
-            )
-        metric_names = (
-            "Distance travelled", "Route cost", "Battery consumed",
-            "Execution time", "Delivery time", "Replanning count", "Collisions",
+            subtitle = "Results appear after delivery."
+        self._panel(
+            rect,
+            "Comparison" if narrow else (
+                "Algorithm comparison" if compare_all_mode else "Algorithm results"
+            ),
+            subtitle,
         )
-        metrics = tuple(
-            (name, value, "—", "—")
-            for name, value in zip(metric_names, a_star_values)
-        ) + (("Delivery success", success_label, "—", "—"),)
-        y += heights + 1
-        row_height = 21
-        for row_index, values in enumerate(metrics):
-            xpos = x
-            for value, (_, fraction) in zip(values, columns):
+        planner_values: dict[str, tuple[str, str, str, str]] = {}
+        for planner_name in display_planners:
+            comparison = None
+            status = "—"
+            if compare_all_mode:
+                comparison = self.compare_all_results.get(planner_name)
+                if self.compare_all_running:
+                    status = (
+                        "Running"
+                        if planner_name == COMPARE_ALGORITHMS[self.compare_all_index]
+                        else "Queued"
+                    )
+            elif self.simulator.params.algorithm == planner_name:
+                if self.simulator.status == "delivered":
+                    result = self.simulator.result
+                    comparison = PlannerComparison(
+                        result.distance_meters,
+                        result.route_cost,
+                        result.battery_consumed_percent,
+                        result.delivery_time_minutes * 60.0,
+                    )
+                elif self.simulator.status == "aborted":
+                    comparison = PlannerComparison(
+                        None, None, None, None, self.simulator.message,
+                    )
+                elif self.simulator.status in ("running", "paused", "waiting"):
+                    status = {
+                        "running": "Running",
+                        "paused": "Paused",
+                        "waiting": "Waiting",
+                    }[self.simulator.status]
+
+            if comparison is None:
+                planner_values[planner_name] = ("—", "—", "—", status)
+            elif comparison.error is not None:
+                planner_values[planner_name] = ("—", "—", "—", "Failed")
+            else:
+                planner_values[planner_name] = (
+                    f"{comparison.distance_meters or 0.0:.0f} m",
+                    f"{comparison.route_cost or 0.0:.2f}",
+                    f"{comparison.battery_used_percent or 0.0:.1f}%",
+                    "Done",
+                )
+        metric_names = ("Distance", "Route cost", "Battery used", "Status")
+        x = rect.x + 14
+        width = rect.width - 28
+        y = rect.y + 70
+        header_height = 44
+        metric_fraction = 0.32 if compare_all_mode else 0.42
+        planner_fraction = (1.0 - metric_fraction) / len(display_planners)
+        column_widths = [int(width * metric_fraction)] + [
+            int(width * planner_fraction) for _ in display_planners
+        ]
+        column_widths[-1] = width - sum(column_widths[:-1])
+        short_names = {
+            "A* Search": "A*",
+            "Genetic Algorithm": "GA",
+            "Simulated Annealing": "SA",
+        }
+        full_names = {
+            "A* Search": ("A*", "Search"),
+            "Genetic Algorithm": ("Genetic", "Algorithm"),
+            "Simulated Annealing": ("Simulated", "Annealing"),
+        }
+        column_headers = (("Metric",),) + tuple(
+            full_names[name] if width >= 280 else (short_names[name],)
+            for name in display_planners
+        )
+        color_by_planner = {
+            "A* Search": BLUE,
+            "Genetic Algorithm": PURPLE,
+            "Simulated Annealing": AMBER,
+        }
+        fill_by_planner = {
+            "A* Search": (48, 83, 119),
+            "Genetic Algorithm": (79, 64, 111),
+            "Simulated Annealing": (122, 75, 77),
+        }
+        column_colors = (TEXT,) + tuple(
+            color_by_planner[name] for name in display_planners
+        )
+        column_fills = ((53, 70, 92),) + tuple(
+            fill_by_planner[name] for name in display_planners
+        )
+        pygame.draw.rect(
+            self.screen, (61, 81, 104),
+            pygame.Rect(x, y, width, header_height), border_radius=6,
+        )
+        column_x = x
+        for column_index, (column_width, header_lines) in enumerate(
+            zip(column_widths, column_headers)
+        ):
+            header_cell = pygame.Rect(
+                column_x + 2, y + 2, column_width - 4, header_height - 4
+            )
+            pygame.draw.rect(
+                self.screen, column_fills[column_index],
+                header_cell, border_radius=4,
+            )
+            first_y = y + (7 if len(header_lines) > 1 else 15)
+            for line_index, header in enumerate(header_lines):
                 self._text(
-                    self.screen, value, (xpos, y + 2),
-                    MUTED if value == "—" or value == "Pending" else TEXT,
-                    self.small_font, int(total_width * fraction) - 8,
+                    self.screen, header,
+                    (column_x + 5, first_y + line_index * 16),
+                    column_colors[column_index],
+                    self.small_font, column_width - 10,
                 )
-                xpos += int(total_width * fraction)
-            if row_index % 2 == 0:
-                pygame.draw.line(
-                    self.screen, (43, 54, 62),
-                    (x, y + row_height), (rect.right - 17, y + row_height),
+            column_x += column_width
+
+        y += header_height
+        comparison_rows = [
+            (
+                metric,
+                *(
+                    planner_values[name][metric_index]
+                    for name in display_planners
+                ),
+            )
+            for metric_index, metric in enumerate(metric_names)
+        ]
+        metric_colors = (BLUE, AMBER, GREEN, ACCENT)
+        row_height = 38
+        for row_index, row_values in enumerate(comparison_rows):
+            row_rect = pygame.Rect(x, y, width, row_height)
+            pygame.draw.rect(
+                self.screen,
+                (61, 81, 104) if row_index % 2 else (49, 68, 91),
+                row_rect,
+            )
+            column_x = x
+            for column_index, (column_width, value) in enumerate(
+                zip(column_widths, row_values)
+            ):
+                if column_index == 0:
+                    pygame.draw.rect(
+                        self.screen, metric_colors[row_index],
+                        pygame.Rect(column_x + 5, y + 13, 3, 12), border_radius=2,
+                    )
+                if value in ("Ready", "Done"):
+                    value_color = GREEN
+                elif value in ("No route", "Failed"):
+                    value_color = RED
+                elif value == "Running":
+                    value_color = BLUE
+                elif column_index > 0:
+                    value_color = column_colors[column_index]
+                else:
+                    value_color = MUTED if value == "—" else TEXT
+                self._text(
+                    self.screen, value,
+                    (column_x + (13 if column_index == 0 else 5), y + 11),
+                    value_color, self.small_font,
+                    column_width - (18 if column_index == 0 else 10),
                 )
+                column_x += column_width
+            pygame.draw.line(
+                self.screen, BORDER, (x, y + row_height - 1),
+                (x + width, y + row_height - 1),
+            )
             y += row_height
 
     def _draw_footer(self) -> None:
         width, height = self.screen.get_size()
         if self.notice:
             color = RED if self.notice_is_error else ACCENT
-            message = f"Mouse wheel scrolls dashboard • {self.notice}"
-            label = f"{message}    •    Esc cancels location selection"
+            messages = []
+            if self.settings_content_height > self.settings_viewport.height:
+                messages.append("Mouse wheel scrolls settings")
+            messages.append(self.notice)
+            if self.selection_mode or self.open_dropdown:
+                messages.append("Esc cancels")
+            label = "    •    ".join(messages)
             self._text(self.screen, label, (20, height - 23), color, self.small_font, width - 40)
         pygame.draw.rect(self.screen, (19, 24, 29), (0, height - 4, width, 4))
 
@@ -1214,7 +1289,6 @@ class DronePlannerApp:
         self.screen.set_clip(pygame.Rect(0, 72, width, max(0, height - 100)))
         self._draw_settings(panels["settings"])
         self._draw_map(panels["map"])
-        self._draw_telemetry(panels["telemetry"])
         self._draw_comparison(panels["compare"])
         self.screen.set_clip(None)
         self._draw_footer()
@@ -1253,7 +1327,7 @@ class DronePlannerApp:
         if success:
             self.selection_mode = None
 
-    def _mission_parameters(self) -> MissionParameters:
+    def _mission_parameters(self, algorithm: str | None = None) -> MissionParameters:
         return MissionParameters(
             package_weight_kg=self.config.package_weight,
             battery_capacity_percent=float(self.config.battery_capacity),
@@ -1262,6 +1336,7 @@ class DronePlannerApp:
             wind_direction=self.config.wind_direction,
             birds_enabled=self.config.moving_birds,
             drones_enabled=self.config.other_drones,
+            algorithm=algorithm or self.config.algorithm,
         )
 
     def _activate(self, key: str) -> None:
@@ -1272,6 +1347,7 @@ class DronePlannerApp:
                 self.notice_is_error = True
                 return
             if dropdown_key == "algorithm":
+                self._clear_compare_all()
                 self.config.algorithm = value
             elif dropdown_key == "weather":
                 self.config.weather = value
@@ -1309,10 +1385,10 @@ class DronePlannerApp:
                 self.notice = "Set both pickup and drop-off locations before starting."
                 self.notice_is_error = True
                 return
-            if self.config.algorithm != "A* Search":
-                self.notice = "Select A* Search to start; automatic algorithm selection is not implemented."
-                self.notice_is_error = True
+            if self.config.algorithm == "Compare All":
+                self._start_compare_all()
                 return
+            self._clear_compare_all()
             success, message = self.simulator.start(
                 self.config.pickup, self.config.dropoff, self._mission_parameters()
             )
@@ -1330,17 +1406,18 @@ class DronePlannerApp:
             self.notice_is_error = False
             return
         elif key == "reset_sim":
+            self._clear_compare_all()
             self.simulator.reset()
             self.notice = "Simulation reset; mission settings and locations were kept."
             self.notice_is_error = False
             return
         elif key == "reset":
+            self._clear_compare_all()
             self.simulator.reset()
             self.config.reset()
             self.selection_mode = None
             self.settings_scroll = 0
             self.camera_rotation = 0.0
-            self.camera_tilt = 0.5
             self.notice = "Simulation and settings reset to their initial values."
             self.notice_is_error = False
             return
@@ -1348,6 +1425,84 @@ class DronePlannerApp:
             return
         self.notice = message
         self.notice_is_error = False
+
+    def _clear_compare_all(self) -> None:
+        self.compare_all_running = False
+        self.compare_all_index = 0
+        self.compare_all_results = {}
+
+    def _start_compare_all(self) -> None:
+        self.compare_all_results = {}
+        self.compare_all_index = 0
+        self.compare_all_running = True
+        self._start_next_compare_all()
+
+    def _start_next_compare_all(self) -> None:
+        while self.compare_all_index < len(COMPARE_ALGORITHMS):
+            algorithm = COMPARE_ALGORITHMS[self.compare_all_index]
+            started, message = self.simulator.start(
+                self.config.pickup,
+                self.config.dropoff,
+                self._mission_parameters(algorithm),
+            )
+            if started:
+                self.notice = (
+                    f"Compare All {self.compare_all_index + 1}/3: "
+                    f"running {algorithm}."
+                )
+                self.notice_is_error = False
+                return
+
+            self.compare_all_results[algorithm] = PlannerComparison(
+                None, None, None, None, message,
+            )
+            self.compare_all_index += 1
+
+        self._complete_compare_all()
+
+    def _complete_compare_all(self) -> None:
+        self.compare_all_running = False
+        failures = [
+            f"{name}: {result.error}"
+            for name, result in self.compare_all_results.items()
+            if result.error is not None
+        ]
+        if failures:
+            self.notice = "Compare All finished with failures: " + "; ".join(failures)
+            self.notice_is_error = True
+        else:
+            self.notice = "Compare All complete. All three deliveries succeeded."
+            self.notice_is_error = False
+
+    def _finish_compare_all_leg(self) -> None:
+        if not self.compare_all_running:
+            return
+        if self.simulator.status not in ("delivered", "aborted"):
+            return
+
+        algorithm = COMPARE_ALGORITHMS[self.compare_all_index]
+        if self.simulator.status == "delivered":
+            result = self.simulator.result
+            self.compare_all_results[algorithm] = PlannerComparison(
+                result.distance_meters,
+                result.route_cost,
+                result.battery_consumed_percent,
+                result.delivery_time_minutes * 60.0,
+            )
+        else:
+            self.compare_all_results[algorithm] = PlannerComparison(
+                None, None, None, None, self.simulator.message,
+            )
+        self.compare_all_index += 1
+        self._start_next_compare_all()
+
+    def _update_simulation(self, delta_seconds: float) -> None:
+        previous_message = self.simulator.message
+        self.simulator.update(delta_seconds, self._mission_parameters())
+        if self.simulator.message != previous_message:
+            self.notice = self.simulator.message
+            self.notice_is_error = self.simulator.status == "aborted"
+        self._finish_compare_all_leg()
 
     def _handle_click(self, position: tuple[int, int]) -> None:
         for key, rect in reversed(self.hitboxes):
@@ -1381,11 +1536,7 @@ class DronePlannerApp:
     def _handle_mouse_motion(self, position: tuple[int, int]) -> None:
         if self.camera_dragging and self.last_camera_position is not None:
             delta_x = position[0] - self.last_camera_position[0]
-            delta_y = position[1] - self.last_camera_position[1]
             self.camera_rotation = (self.camera_rotation + delta_x * 0.6) % 360
-            self.camera_tilt = _clamp(
-                self.camera_tilt - delta_y * 0.004, 0.2, 1.0
-            )
             self.last_camera_position = position
             self.hovered_cell = None
             return
@@ -1407,8 +1558,6 @@ class DronePlannerApp:
             self.settings_scroll = max(0, self.settings_scroll - delta * 32)
             max_scroll = max(0, self.settings_content_height - self.settings_viewport.height)
             self.settings_scroll = min(self.settings_scroll, max_scroll)
-        else:
-            self.page_scroll = max(0, self.page_scroll - delta * 42)
 
     def run(self) -> None:
         running = True
@@ -1452,11 +1601,7 @@ class DronePlannerApp:
                         self.selection_mode = None
                         self.notice = "Location selection cancelled."
                         self.notice_is_error = False
-            previous_message = self.simulator.message
-            self.simulator.update(delta_seconds, self._mission_parameters())
-            if self.simulator.message != previous_message:
-                self.notice = self.simulator.message
-                self.notice_is_error = self.simulator.status == "aborted"
+            self._update_simulation(delta_seconds)
             self._draw()
         pygame.quit()
 

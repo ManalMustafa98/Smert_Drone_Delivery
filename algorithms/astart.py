@@ -2,26 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from heapq import heappop, heappush
 from math import inf
 
 from environment.constraints import minimum_step_cost, movement_cost
 from environment.grid import Cell, CityGrid
+from .routes import NoSafeRouteError, RoutePlan
 
-
-class NoSafeRouteError(ValueError):
-    """Raised when no route satisfies the map and battery constraints."""
-
-
-@dataclass(frozen=True)
-class AStarRoute:
-    path: tuple[Cell, ...]
-    route_cost: float
-    distance_meters: float
-    duration_seconds: float
-    energy_percent: float
-    expanded_nodes: int
+AStarRoute = RoutePlan
 
 
 def astar_search(

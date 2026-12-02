@@ -8,7 +8,7 @@ from environment.grid import CityGrid, project_grid_cell, screen_to_grid
 from gui.state import Configuration
 
 
-class IsometricCoordinateTests(unittest.TestCase):
+class TopDownCoordinateTests(unittest.TestCase):
     def test_cell_centers_round_trip(self):
         origin = (410.0, 120.0)
         for col in range(14):
@@ -24,7 +24,7 @@ class IsometricCoordinateTests(unittest.TestCase):
             screen_to_grid((-500.0, -500.0), (0.0, 0.0), 40.0, 20.0, 14, 12)
         )
 
-    def test_grid_coordinates_round_trip_after_camera_rotation_and_tilt(self):
+    def test_grid_coordinates_round_trip_after_rotation_and_aspect_scaling(self):
         origin = (410.0, 120.0)
         for rotation in (0, 45, 90, 180, 270):
             for tilt in (0.2, 0.5, 1.0):
@@ -118,7 +118,7 @@ class DashboardInteractionTests(unittest.TestCase):
         self.assertEqual(self.app.simulator.position, (0.0, 0.0))
         self.assertTrue(self.app.city.is_walkable(self.app.simulator.start_cell))
 
-    def test_camera_drag_rotates_and_tilts_without_breaking_location_selection(self):
+    def test_camera_drag_rotates_without_breaking_location_selection(self):
         self.app._draw()
         start = self.app.map_view_rect.center
         self.app.camera_dragging = True
@@ -128,7 +128,13 @@ class DashboardInteractionTests(unittest.TestCase):
         self.app._draw()
 
         self.assertAlmostEqual(self.app.camera_rotation, 24.0)
-        self.assertAlmostEqual(self.app.camera_tilt, 0.7)
+        map_area = self.app.map_view_rect
+        expected_ratio = (
+            (map_area.width - 16) / self.app.city.columns
+        ) / (
+            (map_area.height - 16) / self.app.city.rows
+        )
+        self.assertAlmostEqual(self.app.tile_width / self.app.tile_height, expected_ratio)
         point = project_grid_cell(
             (13, 0), self.app.map_origin, self.app.tile_width,
             self.app.tile_height, self.app.camera_rotation,
@@ -136,6 +142,81 @@ class DashboardInteractionTests(unittest.TestCase):
         self.app._set_selection_mode("pickup")
         self.app._handle_click((round(point[0]), round(point[1])))
         self.assertEqual(self.app.config.pickup, (13, 0))
+
+    def test_map_fills_viewport_and_hover_reports_cell_and_route_costs(self):
+        self.app._draw()
+        map_panel = self.app._layout()["map"]
+        self.assertEqual(
+            self.app.map_view_rect,
+            self.pygame.Rect(
+                map_panel.x + 12, map_panel.y + 64,
+                map_panel.width - 24, map_panel.height - 76,
+            ),
+        )
+        map_corners = (
+            self.app._project_vertex(-0.5, -0.5),
+            self.app._project_vertex(self.app.city.columns - 0.5, -0.5),
+            self.app._project_vertex(
+                self.app.city.columns - 0.5, self.app.city.rows - 0.5
+            ),
+            self.app._project_vertex(-0.5, self.app.city.rows - 0.5),
+        )
+        self.assertGreater(
+            max(point[0] for point in map_corners)
+            - min(point[0] for point in map_corners),
+            self.app.map_view_rect.width - 20,
+        )
+        self.assertGreater(
+            max(point[1] for point in map_corners)
+            - min(point[1] for point in map_corners),
+            self.app.map_view_rect.height - 20,
+        )
+
+        building_cell = next(iter(self.app.city.buildings[0].cells()))
+        building_details = self.app._hover_details(building_cell, False)
+        self.assertIn("building", building_details[0].lower())
+        self.assertIn("Step cost: unavailable", building_details)
+
+        open_cell = (5, 4)
+        open_details = self.app._hover_details(open_cell, True)
+        self.assertTrue(
+            any(line.startswith("Average adjacent step cost:") for line in open_details)
+        )
+
+        started, _ = self.app.simulator.start(
+            (3, 3), (13, 0), self.app._mission_parameters()
+        )
+        self.assertTrue(started)
+        route_cell = self.app.simulator.path[1]
+        route_details = self.app._hover_details(route_cell, True)
+        self.assertTrue(
+            any(line.startswith("Active route step cost:") for line in route_details)
+        )
+
+    def test_comparison_keeps_ga_and_sa_but_omits_time_metrics(self):
+        with patch.object(self.app, "_text", wraps=self.app._text) as draw_text:
+            self.app._draw_comparison(self.pygame.Rect(0, 0, 320, 500))
+        labels = [call.args[1] for call in draw_text.call_args_list]
+        self.assertIn("Algorithm comparison", labels)
+        self.assertIn("Genetic", labels)
+        self.assertIn("Algorithm", labels)
+        self.assertIn("Simulated", labels)
+        self.assertIn("Annealing", labels)
+        self.assertNotIn("Delivery time", labels)
+        self.assertNotIn("Execution time", labels)
+        with patch.object(self.app, "_text", wraps=self.app._text) as draw_text:
+            self.app._draw_comparison(self.pygame.Rect(0, 0, 245, 500))
+        narrow_labels = [call.args[1] for call in draw_text.call_args_list]
+        self.assertIn("Comparison", narrow_labels)
+        self.assertIn("Run Compare All to compare routes.", narrow_labels)
+
+    def test_map_does_not_render_wind_badge(self):
+        self.app.config.wind_speed = 24
+        self.app.config.wind_direction = "North-East"
+        with patch.object(self.app, "_text", wraps=self.app._text) as draw_text:
+            self.app._draw()
+        labels = [call.args[1] for call in draw_text.call_args_list]
+        self.assertFalse(any(label.startswith("WIND ") for label in labels))
 
     def test_astar_controls_run_pause_resume_reset_and_render_results(self):
         from gui.dashboard import ROUTE_COLOR
@@ -179,7 +260,7 @@ class DashboardInteractionTests(unittest.TestCase):
                 ground_y = self.app._project_position(
                     self.app.simulator.position
                 )
-                self.assertLess(route_lines[-1].args[3][0][1], ground_y[1])
+                self.assertEqual(route_lines[-1].args[3][0][1], round(ground_y[1]))
             if self.app.simulator.status in ("delivered", "aborted"):
                 break
         self.assertIsNotNone(dropoff_route)
@@ -209,6 +290,36 @@ class DashboardInteractionTests(unittest.TestCase):
         self.assertEqual(
             self.app.clicked_control, "option:algorithm:Genetic Algorithm"
         )
+        self.app.config.choose_location("pickup", (0, 0), self.app.city)
+        self.app.config.choose_location("dropoff", (13, 0), self.app.city)
+        self.app._activate("start")
+        self.assertEqual(self.app.simulator.status, "running")
+        self.assertEqual(self.app.simulator.params.algorithm, "Genetic Algorithm")
+        with patch.object(self.app, "_text", wraps=self.app._text) as draw_text:
+            self.app._draw_comparison(self.pygame.Rect(0, 0, 320, 500))
+        comparison_labels = [call.args[1] for call in draw_text.call_args_list]
+        self.assertIn("Algorithm results", comparison_labels)
+        self.assertIn("Genetic", comparison_labels)
+        self.assertNotIn("A*", comparison_labels)
+        self.assertNotIn("Simulated", comparison_labels)
+        self.assertIn("Running", comparison_labels)
+        self.assertFalse(any(
+            label.endswith((" m", "%")) for label in comparison_labels
+        ))
+
+        for _ in range(500):
+            self.app._update_simulation(0.1)
+            if self.app.simulator.status in ("delivered", "aborted"):
+                break
+        self.assertEqual(self.app.simulator.status, "delivered")
+        result = self.app.simulator.result
+        with patch.object(self.app, "_text", wraps=self.app._text) as draw_text:
+            self.app._draw_comparison(self.pygame.Rect(0, 0, 320, 500))
+        completed_labels = [call.args[1] for call in draw_text.call_args_list]
+        self.assertIn(f"{result.distance_meters:.0f} m", completed_labels)
+        self.assertIn(f"{result.route_cost:.2f}", completed_labels)
+        self.assertIn(f"{result.battery_consumed_percent:.1f}%", completed_labels)
+        self.assertIn("Done", completed_labels)
 
     def test_start_is_clickable_and_explains_missing_setup(self):
         self.assertIn("start", {key for key, _ in self.app.hitboxes})
@@ -219,8 +330,67 @@ class DashboardInteractionTests(unittest.TestCase):
         self.app.config.choose_location("pickup", (0, 0), self.app.city)
         self.app.config.choose_location("dropoff", (13, 0), self.app.city)
         self.app._activate("start")
-        self.assertIn("Select A* Search", self.app.notice)
-        self.assertEqual(self.app.simulator.status, "idle")
+        self.assertIn("Compare All 1/3", self.app.notice)
+        self.assertEqual(self.app.simulator.status, "running")
+        self.assertEqual(self.app.simulator.params.algorithm, "A* Search")
+        self.assertEqual(
+            set(self.app.simulator.planner_comparisons),
+            {"A* Search", "Genetic Algorithm", "Simulated Annealing"},
+        )
+        with patch.object(self.app, "_text", wraps=self.app._text) as draw_text:
+            self.app._draw_comparison(self.pygame.Rect(0, 0, 320, 500))
+        comparison_labels = [call.args[1] for call in draw_text.call_args_list]
+        self.assertIn("Battery used", comparison_labels)
+        self.assertIn("Running", comparison_labels)
+        self.assertEqual(comparison_labels.count("Queued"), 2)
+        self.assertNotIn("Ready", comparison_labels)
+        self.assertFalse(any(
+            label.endswith((" m", "%")) for label in comparison_labels
+        ))
+
+    def test_compare_all_runs_each_planner_and_updates_the_header(self):
+        self.app.config.choose_location("pickup", (0, 0), self.app.city)
+        self.app.config.choose_location("dropoff", (13, 0), self.app.city)
+        self.app._activate("start")
+
+        for expected_index, algorithm in enumerate(
+            ("A* Search", "Genetic Algorithm", "Simulated Annealing")
+        ):
+            self.assertTrue(self.app.compare_all_running)
+            self.assertEqual(self.app.compare_all_index, expected_index)
+            self.assertEqual(self.app.simulator.params.algorithm, algorithm)
+            self.assertEqual(self.app.simulator.current_cell, (0, 0))
+            self.assertEqual(self.app.simulator.traveled_cells, [(0, 0)])
+            with patch.object(self.app, "_text", wraps=self.app._text) as draw_text:
+                self.app._draw_header()
+            header_labels = [call.args[1] for call in draw_text.call_args_list]
+            self.assertIn(f"RUN {expected_index + 1}/3 • {algorithm}", header_labels)
+
+            for _ in range(500):
+                self.app._update_simulation(0.1)
+                if (
+                    not self.app.compare_all_running
+                    or self.app.compare_all_index > expected_index
+                ):
+                    break
+            self.assertIn(algorithm, self.app.compare_all_results)
+            self.assertIsNone(self.app.compare_all_results[algorithm].error)
+
+        self.assertFalse(self.app.compare_all_running)
+        self.assertEqual(self.app.simulator.status, "delivered")
+        self.assertIn("Compare All complete", self.app.notice)
+        with patch.object(self.app, "_text", wraps=self.app._text) as draw_text:
+            self.app._draw_comparison(self.pygame.Rect(0, 0, 320, 500))
+        comparison_labels = [call.args[1] for call in draw_text.call_args_list]
+        self.assertEqual(comparison_labels.count("Done"), 3)
+
+    def test_simulated_annealing_selection_starts_mission(self):
+        self.app.config.algorithm = "Simulated Annealing"
+        self.app.config.choose_location("pickup", (0, 0), self.app.city)
+        self.app.config.choose_location("dropoff", (13, 0), self.app.city)
+        self.app._activate("start")
+        self.assertEqual(self.app.simulator.status, "running")
+        self.assertEqual(self.app.simulator.params.algorithm, "Simulated Annealing")
 
     def test_map_clicks_select_locations_and_reject_blocked_cells(self):
         from environment.grid import project_grid_cell
@@ -314,10 +484,10 @@ class DashboardInteractionTests(unittest.TestCase):
         self.app._draw()
         panels = self.app._layout()
         self.assertGreater(panels["map"].width, 400)
-        self.assertLessEqual(panels["telemetry"].right, 1200)
+        self.assertLessEqual(panels["compare"].right, 1200)
         self.app._handle_wheel(-10, (1000, 700))
         self.app._draw()
-        self.assertGreater(self.app.page_scroll, 0)
+        self.assertEqual(panels["map"].top, panels["compare"].top)
 
     def test_auto_size_and_map_scale_at_common_resolutions(self):
         desktop_width, desktop_height = self.pygame.display.get_desktop_sizes()[0]
@@ -326,31 +496,37 @@ class DashboardInteractionTests(unittest.TestCase):
         self.assertLessEqual(initial_height, desktop_height)
 
         resolutions = (
-            (1366, 768), (1920, 1080), (1280, 800),
+            (1024, 768), (1366, 768), (1920, 1080), (1280, 800),
             (desktop_width, desktop_height),
         )
         for width, height in dict.fromkeys(resolutions):
             with self.subTest(resolution=(width, height)):
-                self.app.page_scroll = 0
                 self.app.screen = self.pygame.display.set_mode(
                     (width, height), self.pygame.RESIZABLE
                 )
                 self.app._draw()
                 panels = self.app._layout()
                 self.assertLessEqual(panels["map"].right, width)
-                self.assertLessEqual(panels["telemetry"].right, width)
+                self.assertLessEqual(panels["compare"].right, width)
                 self.assertGreater(self.app.tile_width, 1)
-                self.assertEqual(
-                    panels["telemetry"].top > panels["map"].top,
-                    width < 1120,
+                self.assertEqual(panels["compare"].top, panels["map"].top)
+                self.assertEqual(panels["compare"].height, panels["map"].height)
+                self.assertLessEqual(
+                    self.app.settings_content_height,
+                    self.app.settings_viewport.height,
                 )
-
-                if width >= 1120:
-                    main_width = (
-                        panels["telemetry"].right - panels["map"].x
+                if height == 768:
+                    self.assertGreaterEqual(
+                        self.app.settings_content_height,
+                        self.app.settings_viewport.height * 0.9,
                     )
-                    self.assertGreaterEqual(panels["map"].width / main_width, 0.65)
-                    self.assertLessEqual(panels["map"].width / main_width, 0.75)
+                self.assertEqual(self.app.settings_scroll, 0)
+                self.assertTrue(
+                    all(
+                        self.app.settings_viewport.contains(rect)
+                        for _, rect in self.app.hitboxes
+                    )
+                )
 
                 point = project_grid_cell(
                     (13, 0), self.app.map_origin,
@@ -422,7 +598,6 @@ class DashboardInteractionTests(unittest.TestCase):
         self.app.run()
 
         self.assertAlmostEqual(self.app.camera_rotation, 12.0)
-        self.assertAlmostEqual(self.app.camera_tilt, 0.6)
 
     def test_main_entry_point_renders_application(self):
         from gui.dashboard import DronePlannerApp

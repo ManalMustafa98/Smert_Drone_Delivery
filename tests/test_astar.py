@@ -111,6 +111,29 @@ class MissionSimulationTests(unittest.TestCase):
         self.assertFalse(success)
         self.assertIn("15% safety reserve", message)
 
+    def test_genetic_and_annealing_planners_complete_missions(self):
+        for algorithm in ("Genetic Algorithm", "Simulated Annealing"):
+            with self.subTest(algorithm=algorithm):
+                params = replace(MissionParameters(), algorithm=algorithm)
+                started, message = self.simulator.start((0, 0), (13, 0), params)
+                self.assertTrue(started, message)
+                heavy_rain = replace(params, weather="Heavy Rain")
+                self.simulator.update(0.1, heavy_rain)
+                self.assertEqual(self.simulator.status, "waiting")
+                self.simulator.update(0.1, params)
+                self.assertEqual(self.simulator.status, "running")
+                self.assertEqual(self.simulator.params.algorithm, algorithm)
+                for _ in range(500):
+                    self.simulator.update(0.1, params)
+                    if self.simulator.status in ("delivered", "aborted"):
+                        break
+                self.assertEqual(self.simulator.status, "delivered")
+                self.assertIn(algorithm, self.simulator.planner_comparisons)
+                self.assertIsNone(
+                    self.simulator.planner_comparisons[algorithm].error
+                )
+                self.simulator.reset()
+
     def test_changing_weather_waits_safely_then_replans(self):
         clear = MissionParameters()
         self.assertTrue(self.simulator.start((0, 0), (13, 0), clear)[0])

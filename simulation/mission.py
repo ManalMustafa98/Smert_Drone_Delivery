@@ -1,11 +1,14 @@
-"""A small cell-based delivery simulation driven by the A* planner."""
+"""A small cell-based delivery simulation using the selected route planner."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from time import perf_counter
 
-from algorithms.astart import AStarRoute, NoSafeRouteError, astar_search
+from algorithms.annealing import simulated_annealing_search
+from algorithms.astart import NoSafeRouteError, astar_search
+from algorithms.genetic import genetic_search
+from algorithms.routes import RoutePlan
 from environment.constraints import (
     BATTERY_RESERVE_PERCENT,
     MovementCost,
@@ -29,6 +32,7 @@ class MissionParameters:
     wind_direction: str = "North"
     birds_enabled: bool = False
     drones_enabled: bool = False
+    algorithm: str = "A* Search"
 
 
 @dataclass(frozen=True)
@@ -43,8 +47,17 @@ class MissionResult:
     delivery_success: bool
 
 
+@dataclass(frozen=True)
+class PlannerComparison:
+    distance_meters: float | None
+    route_cost: float | None
+    battery_used_percent: float | None
+    duration_seconds: float | None
+    error: str | None = None
+
+
 class MissionSimulator:
-    """Moves one drone along safe A* paths and reports measured mission data."""
+    """Moves one drone along safe planned routes and reports mission data."""
 
     def __init__(self, city: CityGrid, obstacles: ObstacleField) -> None:
         self.city = city
@@ -74,6 +87,7 @@ class MissionSimulator:
         self.replanning_count = 0
         self.collisions = 0
         self.planner_time_seconds = 0.0
+        self.planner_comparisons: dict[str, PlannerComparison] = {}
         self._waiting_seconds = 0.0
         self._retry_seconds = 0.0
         self._last_edge_target: Cell | None = None
@@ -148,18 +162,42 @@ class MissionSimulator:
             return False, "Battery capacity must be between 1% and 100%."
         if params.battery_capacity_percent <= BATTERY_RESERVE_PERCENT:
             return False, "Battery capacity must exceed the 15% safety reserve."
+        planner_names = (
+            "A* Search", "Genetic Algorithm", "Simulated Annealing",
+        )
+        if params.algorithm not in (*planner_names, "Compare All"):
+            return False, f"Unknown route planner: {params.algorithm}."
 
         battery_budget = params.battery_capacity_percent - BATTERY_RESERVE_PERCENT
-        try:
-            outbound = self._search(
-                self.start_cell, pickup, params, battery_budget, set(),
-            )
-            inbound = self._search(
-                pickup, dropoff, params,
-                battery_budget - outbound.energy_percent, set(),
-            )
-        except NoSafeRouteError as error:
-            return False, str(error)
+        for algorithm in planner_names:
+            try:
+                outbound = self._search(
+                    self.start_cell, pickup, params, battery_budget, set(),
+                    algorithm=algorithm, record_time=False,
+                )
+                inbound = self._search(
+                    pickup, dropoff, params,
+                    battery_budget - outbound.energy_percent, set(),
+                    algorithm=algorithm, record_time=False,
+                )
+            except NoSafeRouteError as error:
+                self.planner_comparisons[algorithm] = PlannerComparison(
+                    None, None, None, None, str(error)
+                )
+            else:
+                self.planner_comparisons[algorithm] = PlannerComparison(
+                    outbound.distance_meters + inbound.distance_meters,
+                    outbound.route_cost + inbound.route_cost,
+                    outbound.energy_percent + inbound.energy_percent,
+                    outbound.duration_seconds + inbound.duration_seconds,
+                )
+
+        selected_planner = (
+            "A* Search" if params.algorithm == "Compare All" else params.algorithm
+        )
+        selected_comparison = self.planner_comparisons[selected_planner]
+        if selected_comparison.error is not None:
+            return False, selected_comparison.error
 
         self.current_cell = self.start_cell
         self.stage = "to pickup"
@@ -175,9 +213,14 @@ class MissionSimulator:
             self._retry_seconds = 0.0
         else:
             self.status = "running"
+            message_prefix = (
+                "All planners compared; A* route ready."
+                if params.algorithm == "Compare All"
+                else f"{params.algorithm} route ready."
+            )
             self.message = (
-                f"A* route ready. Estimated delivery: "
-                f"{(outbound.duration_seconds + inbound.duration_seconds) / 60:.1f} min."
+                f"{message_prefix} Estimated delivery: "
+                f"{(selected_comparison.duration_seconds or 0.0) / 60:.1f} min."
             )
         return True, self.message
 
@@ -326,10 +369,24 @@ class MissionSimulator:
         params: MissionParameters,
         energy_budget: float,
         blocked: set[Cell],
-    ) -> AStarRoute:
+        *,
+        algorithm: str | None = None,
+        record_time: bool = True,
+    ) -> RoutePlan:
         begun = perf_counter()
         try:
-            return astar_search(
+            planner_name = algorithm or params.algorithm
+            if planner_name == "Compare All":
+                planner_name = "A* Search"
+            planners = {
+                "A* Search": astar_search,
+                "Genetic Algorithm": genetic_search,
+                "Simulated Annealing": simulated_annealing_search,
+            }
+            planner = planners.get(planner_name)
+            if planner is None:
+                raise NoSafeRouteError(f"Unknown route planner: {planner_name}.")
+            return planner(
                 self.city,
                 start,
                 goal,
@@ -344,7 +401,8 @@ class MissionSimulator:
                 blocked_cells=blocked,
             )
         finally:
-            self.planner_time_seconds += perf_counter() - begun
+            if record_time:
+                self.planner_time_seconds += perf_counter() - begun
 
     def _cost_for_current_edge(self, target: Cell) -> MovementCost:
         return movement_cost(
@@ -416,4 +474,5 @@ class MissionSimulator:
             wind_direction=live.wind_direction,
             birds_enabled=live.birds_enabled,
             drones_enabled=live.drones_enabled,
+            algorithm=self.params.algorithm,
         )
